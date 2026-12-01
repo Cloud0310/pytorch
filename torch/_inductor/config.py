@@ -1302,7 +1302,8 @@ split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
 
 # A deterministic mode that skips any on device benchmarking in Inductor
 # if we know they affect numerics, and turns off Triton's FMA contraction
-# (see triton.enable_fp_fusion).  WARNING: Expect perf hit in this mode.
+# (see triton.enable_fp_fusion). False does not opt out when deterministic
+# algorithms are enabled for this thread. WARNING: Expect perf hit in this mode.
 deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
 
 
