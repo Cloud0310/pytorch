@@ -80,7 +80,8 @@ PyObject* THCPModule_setDevice_wrap(PyObject* self, PyObject* arg) {
   END_HANDLE_TH_ERRORS
 }
 
-PyObject* THCPModule_exchangeDevice(PyObject* self, PyObject* arg) {
+template <bool make_context_current = false>
+static PyObject* THCPModule_exchangeDevice(PyObject* self, PyObject* arg) {
   HANDLE_TH_ERRORS
   TORCH_CHECK(THPUtils_checkLong(arg), "invalid argument to exchangeDevice");
   auto device_index = THPUtils_unpackDeviceIndex(arg);
@@ -90,6 +91,11 @@ PyObject* THCPModule_exchangeDevice(PyObject* self, PyObject* arg) {
 
   torch::utils::device_lazy_init(at::kCUDA);
   auto current_device = c10::cuda::ExchangeDevice(device_index);
+  if constexpr (make_context_current) {
+    if (current_device == device_index) {
+      c10::cuda::MakePrimaryContextCurrent(device_index);
+    }
+  }
 
   return THPUtils_packDeviceIndex(current_device);
   END_HANDLE_TH_ERRORS
@@ -2509,7 +2515,11 @@ static void initCudaMethodBindings(PyObject* module) {
 static struct PyMethodDef _THCPModule_methods[] = {
     {"_cuda_init", THCPModule_initExtension, METH_NOARGS, nullptr},
     {"_cuda_setDevice", THCPModule_setDevice_wrap, METH_O, nullptr},
-    {"_cuda_exchangeDevice", THCPModule_exchangeDevice, METH_O, nullptr},
+    {"_cuda_exchangeDevice", THCPModule_exchangeDevice<>, METH_O, nullptr},
+    {"_cuda_exchangeDeviceWithContext",
+     THCPModule_exchangeDevice<true>,
+     METH_O,
+     nullptr},
     {"_cuda_maybeExchangeDevice",
      THCPModule_maybeExchangeDevice,
      METH_O,

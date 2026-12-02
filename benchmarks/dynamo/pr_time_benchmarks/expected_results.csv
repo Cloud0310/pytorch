@@ -150,19 +150,19 @@ nn_module_guard_eval_dynamic,instruction_count,90130,0.1
 
 
 
-autograd_function_apply_13_in_2_out_no_save,instruction_count,32050,0.1
+autograd_function_apply_13_in_2_out_no_save,instruction_count,30830,0.1
 
 
 
-runtime_overhead_inductor,instruction_count,141700,0.1
+runtime_overhead_inductor,instruction_count,131800,0.1
 
 
 
-runtime_overhead_inductor_inference_mode,instruction_count,154600,0.1
+runtime_overhead_inductor_inference_mode,instruction_count,144800,0.1
 
 
 
-runtime_overhead_inductor_requires_grad,instruction_count,166100,0.1
+runtime_overhead_inductor_requires_grad,instruction_count,154900,0.1
 
 
 
@@ -170,15 +170,15 @@ runtime_overhead_inductor_requires_grad_backward,instruction_count,107500,0.1
 
 
 
-runtime_overhead_inductor_dynamic,instruction_count,138500,0.1
+runtime_overhead_inductor_dynamic,instruction_count,128600,0.1
 
 
 
-runtime_overhead_inductor_inference_mode_dynamic,instruction_count,152100,0.1
+runtime_overhead_inductor_inference_mode_dynamic,instruction_count,141900,0.1
 
 
 
-runtime_overhead_inductor_requires_grad_dynamic,instruction_count,163200,0.1
+runtime_overhead_inductor_requires_grad_dynamic,instruction_count,153600,0.1
 
 
 
