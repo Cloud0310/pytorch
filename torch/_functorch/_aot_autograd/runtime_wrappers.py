@@ -2189,6 +2189,11 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
 #     // (2) a and b both don't require gradients. Create a base from the storage
 #     //     assert a._base is None and b._base is None
 #     //     base = torch.Tensor(a.storage())
+#     // (3) inference graph where some of the aliases have a ._base and the rest have
+#     //     ._base=None (e.g. an expand returned by Inductor next to a no-op view that kept
+#     //     ._base, #205159). If every alias with ._base=None lies within the extent of the
+#     //     shared ._base, and that ._base starts at storage offset 0, use it as the base.
+#     //     Otherwise (nonzero offset, or an alias reaching outside of it) we raise.
 #     a_updated, out = traced_forward(base)
 #     a.copy_(a_updated)
 #     return out
@@ -2244,6 +2249,23 @@ def merge_view_inputs(
         if view2._base is not None and view2.dtype != view2._base.dtype:
             return False
         return True
+
+    def _lies_within_extent(view: torch.Tensor, base: torch.Tensor) -> bool:
+        def element_range(t: torch.Tensor) -> tuple[int, int] | None:
+            sizes = t.size()
+            if not all(isinstance(d, int) for d in (*sizes, *t.stride())):
+                return None
+            if t.numel() == 0:
+                return (0, -1)
+            lo = t.storage_offset()
+            return lo, lo + sum((sz - 1) * st for sz, st in zip(sizes, t.stride()))
+
+        view_range, base_range = element_range(view), element_range(base)
+        if view_range is None or base_range is None:
+            return False
+        return view_range[1] < view_range[0] or (
+            base_range[0] <= view_range[0] and view_range[1] <= base_range[1]
+        )
 
     def _format_input(idx: int) -> str:
         if (
@@ -2395,7 +2417,10 @@ def merge_view_inputs(
             synthetic_base.set_(example_alias.untyped_storage())
             synthetic_base_desc = SyntheticBaseAOTInput(fwd_inputs_descs[example_idx])
         else:
-            # Case where all of the aliases require gradients, and have the same _base.
+            # Case where the aliases with a ._base all share one real ._base, and
+            # that is the synthetic base. Aliases with ._base=None must be the
+            # synthetic base itself, except in an inference graph where they may
+            # also be views that lie within its extent (see below).
             i, synthetic_base = non_none_bases[0]
             synthetic_base_desc = ViewBaseAOTInput(fwd_inputs_descs[i])
             for j, other_base in non_none_bases[1:]:
@@ -2405,24 +2430,42 @@ def merge_view_inputs(
                         f"Aliased inputs share storage but have different autograd ._base tensors: "
                         f"{_format_input(i)} and {_format_input(j)} have ._base fields that point to different tensors."
                     )
+            # In an inference graph there is no autograd graph to preserve, so a
+            # ._base=None alias (e.g. an expand returned by Inductor next to a
+            # no-op view that kept ._base, #205159) can be regenerated from
+            # synthetic_base with as_strided. That is only correct when
+            # synthetic_base starts at storage offset 0 (the offset that
+            # gen_alias_from_base adds is counted from the storage start) and
+            # the alias lies within its extent (synthetic_base is the only
+            # tensor passed to the graph, so mutations outside of it are lost).
+            # In training the pairwise check above already guarantees that a
+            # ._base=None alias is synthetic_base, so this is an invariant.
             for alias in aliases_with_none_bases:
-                if alias is not synthetic_base:
-                    none_base_indices = [
-                        _format_input(k)
-                        for k in aliased_input_indices
-                        if fwd_inputs[k]._base is None
-                    ]
-                    has_base_indices = [
-                        _format_input(k)
-                        for k in aliased_input_indices
-                        if fwd_inputs[k]._base is not None
-                    ]
-                    raise AssertionError(
-                        f"aot_autograd() does not yet handle non-differentiable view input mutations. "
-                        f"Aliased inputs share storage but have mixed autograd ._base states: "
-                        f"{has_base_indices} have ._base set, while "
-                        f"{none_base_indices} have ._base=None (and are not the synthetic base)."
-                    )
+                if alias is synthetic_base:
+                    continue
+                if (
+                    is_inference
+                    and synthetic_base.storage_offset() == 0
+                    and _lies_within_extent(alias, synthetic_base)
+                ):
+                    continue
+                none_base_indices = [
+                    _format_input(k)
+                    for k in aliased_input_indices
+                    if fwd_inputs[k]._base is None
+                ]
+                has_base_indices = [
+                    _format_input(k)
+                    for k in aliased_input_indices
+                    if fwd_inputs[k]._base is not None
+                ]
+                raise AssertionError(
+                    f"aot_autograd() does not yet handle non-differentiable view input mutations. "
+                    f"Aliased inputs share storage but have mixed autograd ._base states: "
+                    f"{has_base_indices} have ._base set, while "
+                    f"{none_base_indices} have ._base=None (and are not the synthetic base "
+                    f"or a view within the extent of a synthetic base at storage offset 0)."
+                )
         base_args.append(synthetic_base)
         base_args_descs.append(synthetic_base_desc)
         for curr_view_idx in aliased_input_indices:
