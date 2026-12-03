@@ -4101,6 +4101,710 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
                 dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
                 self.assertEqual(param.grad.full_tensor(), ref_param.grad)
 
+    def test_design_a_overrides_guards_and_composability(self):
+        from torch.distributed._composable.replicate_with_fsdp import replicate
+
+        mesh = init_device_mesh("cpu", (self.world_size,))
+        model = _ChunkedLossModel(tie=False, frozen=False)
+        fully_shard(model.body, mesh=mesh, reshard_after_forward=True)
+        fully_shard([model.norm, model.head], mesh=mesh, reshard_after_forward=True)
+        fully_shard(model, mesh=mesh)
+        tokens = torch.arange(8)
+
+        # set_partial_backward(True) before root forward (lazy init) raises;
+        # set_partial_backward(False) before lazy init is an idempotent no-op.
+        model.head.set_partial_backward(False)
+        with self.assertRaisesRegex(RuntimeError, "needs the root forward"):
+            model.head.set_partial_backward(True)
+
+        hidden = model(tokens)
+        head_group = model.head._get_fsdp_state()._fsdp_param_group
+
+        # Strict acquire raises on duplicate enable; release is idempotent.
+        model.head.set_manual_reshard(True)
+        with self.assertRaisesRegex(
+            RuntimeError, "set_manual_reshard\\(True\\) is already enabled"
+        ):
+            model.head.set_manual_reshard(True)
+        model.head.set_manual_reshard(False)
+        model.head.set_manual_reshard(False)
+
+        model.head.set_defer_gradient_reduction(True)
+        with self.assertRaisesRegex(
+            RuntimeError, "set_defer_gradient_reduction\\(True\\) is already enabled"
+        ):
+            model.head.set_defer_gradient_reduction(True)
+        model.head.set_defer_gradient_reduction(False)
+        model.head.set_defer_gradient_reduction(False)
+
+        model.head.set_partial_backward(True)
+        with self.assertRaisesRegex(
+            RuntimeError, "set_partial_backward\\(True\\) is already enabled"
+        ):
+            model.head.set_partial_backward(True)
+        with self.assertRaisesRegex(
+            RuntimeError, "set_partial_backward\\(True\\) is already enabled"
+        ):
+            model.body.set_partial_backward(True)
+        with self.assertRaisesRegex(
+            RuntimeError, "must be called on the module that enabled it"
+        ):
+            model.body.set_partial_backward(False)
+        model.head.set_partial_backward(False)
+        model.head.set_partial_backward(False)
+
+        # finalize_backward (both async_op=False and True) rejects any active override.
+        model.set_manual_backward_finalization(True)
+        for async_op in (False, True):
+            model.head.set_partial_backward(True)
+            with self.assertRaisesRegex(
+                RuntimeError, "cannot be called while set_partial_backward\\(True\\)"
+            ):
+                model.finalize_backward(async_op=async_op)
+            model.head.set_partial_backward(False)
+
+            model.head.set_defer_gradient_reduction(True)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "cannot be called while set_defer_gradient_reduction\\(True\\)",
+            ):
+                model.finalize_backward(async_op=async_op)
+            model.head.set_defer_gradient_reduction(False)
+
+            model.head.set_manual_reshard(True)
+            with self.assertRaisesRegex(
+                RuntimeError, "cannot be called while set_manual_reshard\\(True\\)"
+            ):
+                model.finalize_backward(async_op=async_op)
+            model.head.set_manual_reshard(False)
+        model.set_manual_backward_finalization(False)
+
+        # set_partial_backward inside an active backward raises.
+        def _toggle_in_bw(grad):
+            with self.assertRaisesRegex(RuntimeError, "outside backward"):
+                model.head.set_partial_backward(True)
+            return grad
+
+        probe = hidden.detach().requires_grad_()
+        probe.register_hook(_toggle_in_bw)
+        (probe * 2).sum().backward()
+
+        # Un-detached backward reaching an FSDP module outside scope raises.
+        model.head.set_manual_reshard(True)
+        model.head.set_defer_gradient_reduction(True)
+        model.head.set_partial_backward(True)
+        try:
+            model.head.unshard()
+            with self.assertRaisesRegex(
+                RuntimeError, "Backward inside partial_backward reached"
+            ):
+                model.head(hidden).sum().backward()
+        finally:
+            model.head.set_partial_backward(False)
+            model.head.set_defer_gradient_reduction(False)
+            model.head.set_manual_reshard(False)
+        model.reset_iter_state()
+
+        # Mid-forward and mid-backward exceptions inside partial_backward recover
+        # cleanly via reset_iter_state(), which clears all 3 overrides.
+        hidden = model(tokens)
+        model.head.set_manual_reshard(True)
+        model.head.set_defer_gradient_reduction(True)
+        model.head.set_partial_backward(True)
+        model.head.unshard()
+
+        def _boom_fwd(x):
+            raise RuntimeError("mid-forward boom")
+
+        with (
+            mock.patch.object(model.head, "forward", _boom_fwd),
+            self.assertRaisesRegex(RuntimeError, "mid-forward boom"),
+        ):
+            model.head(hidden.detach())
+        model.reset_iter_state()
+        self.assertFalse(head_group._manual_reshard)
+        self.assertFalse(head_group._defer_gradient_reduction)
+        self.assertIsNone(
+            model.head._get_fsdp_state()._state_ctx.partial_backward_states
+        )
+
+        # Mid-backward exception (after final callback queued) recovers cleanly.
+        hidden = model(tokens)
+        model.head.set_manual_reshard(True)
+        model.head.set_defer_gradient_reduction(True)
+        model.head.set_partial_backward(True)
+        model.head.unshard()
+        c = hidden.detach().requires_grad_()
+        out = model.head(c)
+
+        def _boom_bw(grad):
+            raise RuntimeError("mid-backward boom")
+
+        out.register_hook(_boom_bw)
+        with self.assertRaisesRegex(RuntimeError, "mid-backward boom"):
+            out.sum().backward()
+        model.reset_iter_state()
+        self.assertFalse(
+            model.head._get_fsdp_state()._state_ctx.post_backward_final_callback_queued
+        )
+
+        # Implicit _backward_prefetch (NO explicit prefetch set) and explicit
+        # forward/backward prefetch both stay inside partial_backward scope and
+        # preserve outer post_forward_order & _post_forward_indices.
+        sep_model = _ChunkedLossModel(tie=False, frozen=False)
+        fully_shard(sep_model.body, mesh=mesh, reshard_after_forward=True)
+        fully_shard(sep_model.norm, mesh=mesh, reshard_after_forward=True)
+        fully_shard(sep_model.head, mesh=mesh, reshard_after_forward=True)
+        fully_shard(sep_model, mesh=mesh)
+        sep_hidden = sep_model(tokens)
+        sep_comm = sep_model.head._get_fsdp_state()._comm_ctx
+        sep_pf_before = list(sep_comm.post_forward_order)
+        norm_group = sep_model.norm._get_fsdp_state()._fsdp_param_group
+        body_group = sep_model.body._get_fsdp_state()._fsdp_param_group
+        norm_indices_before = list(norm_group._post_forward_indices)
+        self.assertTrue(body_group.is_sharded)
+        self.assertTrue(norm_group.is_sharded)
+        sep_model.head.set_manual_reshard(True)
+        sep_model.head.set_defer_gradient_reduction(True)
+        sep_model.head.set_partial_backward(True)
+        try:
+            sep_model.head.unshard()
+            c = sep_hidden.detach().requires_grad_()
+            sep_model.head(c).sum().backward()
+            self.assertEqual(sep_comm.post_forward_order, sep_pf_before)
+            self.assertEqual(norm_group._post_forward_indices, norm_indices_before)
+            self.assertTrue(body_group.is_sharded)
+            self.assertTrue(norm_group.is_sharded)
+            # Explicit reshard() still works inside set_manual_reshard(True).
+            sep_model.head.reshard()
+            self.assertIsInstance(sep_model.head.weight, DTensor)
+        finally:
+            sep_model.head.set_partial_backward(False)
+            sep_model.head.set_defer_gradient_reduction(False)
+            sep_model.head.set_manual_reshard(False)
+        sep_model.reset_iter_state()
+
+        # Explicit forward & backward prefetch to outside-scope modules is skipped.
+        sep_model.head.set_modules_to_forward_prefetch([sep_model.body])
+        sep_model.head.set_modules_to_backward_prefetch([sep_model.body])
+        sep_hidden = sep_model(tokens)
+        sep_model.head.set_manual_reshard(True)
+        sep_model.head.set_defer_gradient_reduction(True)
+        sep_model.head.set_partial_backward(True)
+        try:
+            sep_model.head.unshard()
+            c = sep_hidden.detach().requires_grad_()
+            sep_model.head(c).sum().backward()
+            self.assertTrue(body_group.is_sharded)
+        finally:
+            sep_model.head.set_partial_backward(False)
+            sep_model.head.set_defer_gradient_reduction(False)
+            sep_model.head.set_manual_reshard(False)
+        sep_model.reset_iter_state()
+
+        # P1 fail-fast: frozen decoder forgetting to disable partial_backward
+        # before its final backward raises on the next root forward instead of
+        # silently dropping gradients.
+        frozen_model = _ChunkedLossModel(tie=False, frozen=True)
+        fully_shard(frozen_model.body, mesh=mesh, reshard_after_forward=True)
+        fully_shard([frozen_model.norm, frozen_model.head], mesh=mesh)
+        fully_shard(frozen_model, mesh=mesh)
+        f_hidden = frozen_model(tokens)
+        # Frozen-output post_forward_order guard: frozen body & norm produced
+        # grad-free outputs, so post_forward_order stays empty.
+        f_comm = frozen_model.head._get_fsdp_state()._comm_ctx
+        self.assertEqual(f_comm.post_forward_order, [])
+        frozen_model.head.set_manual_reshard(True)
+        frozen_model.head.set_defer_gradient_reduction(True)
+        frozen_model.head.set_partial_backward(True)
+        try:
+            frozen_model.head.unshard()
+            frozen_model.head(f_hidden.detach()).sum().backward()
+        finally:
+            frozen_model.head.set_partial_backward(False)
+            frozen_model.head.set_defer_gradient_reduction(False)
+            frozen_model.head.set_manual_reshard(False)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "started a new forward after a backward under set_partial_backward",
+        ):
+            frozen_model(tokens)
+        frozen_model.reset_iter_state()
+        # After reset_iter_state(), forward succeeds cleanly.
+        frozen_model(tokens)
+
+        # HSDP (RS=True, AR=False) and int reshard_after_forward are preserved
+        # untouched by set_manual_reshard / set_defer_gradient_reduction.
+        mesh_2d = init_device_mesh("cpu", (2, 2), mesh_dim_names=("rep", "shard"))
+        hsdp_model = _ChunkedLossModel(tie=False, frozen=False)
+        fully_shard(hsdp_model.body, mesh=mesh_2d, reshard_after_forward=1)
+        fully_shard(
+            [hsdp_model.norm, hsdp_model.head], mesh=mesh_2d, reshard_after_forward=1
+        )
+        fully_shard(hsdp_model, mesh=mesh_2d)
+        hsdp_model.set_requires_gradient_sync(True)
+        hsdp_model.set_requires_all_reduce(False)
+        hsdp_group = hsdp_model.head._get_fsdp_state()._fsdp_param_group
+        pf_mesh_before = hsdp_group.post_forward_mesh_info
+        hsdp_model.head.set_manual_reshard(True)
+        hsdp_model.head.set_defer_gradient_reduction(True)
+        self.assertTrue(hsdp_group.reduce_grads)
+        self.assertFalse(hsdp_group.all_reduce_grads)
+        self.assertFalse(hsdp_group._effective_reduce_grads)
+        self.assertFalse(hsdp_group._effective_reshard_after_forward)
+        self.assertFalse(hsdp_group._effective_reshard_after_backward)
+        hsdp_model.head.set_defer_gradient_reduction(False)
+        hsdp_model.head.set_manual_reshard(False)
+        self.assertTrue(hsdp_group.reduce_grads)
+        self.assertFalse(hsdp_group.all_reduce_grads)
+        self.assertIs(hsdp_group.post_forward_mesh_info, pf_mesh_before)
+
+        # ReplicateModule (DDPMeshInfo) is a clean no-op for both overrides.
+        rep_mod = nn.Linear(8, 8)
+        replicate(rep_mod, mesh=mesh)
+        rep_mod.set_manual_reshard(True)
+        rep_mod.set_manual_reshard(True)  # no-op, does not raise
+        rep_mod.set_manual_reshard(False)
+        rep_mod.set_defer_gradient_reduction(True)
+        rep_mod.set_defer_gradient_reduction(True)  # no-op, does not raise
+        rep_mod.set_defer_gradient_reduction(False)
+
+
+class _ChunkedLossModel(nn.Module):
+    """A decoder whose output projection a chunked loss runs on its own. A
+    frozen decoder detaches after the embedding, so no outer backward follows
+    the chunked loss, while a tied head still trains the embedding."""
+
+    def __init__(self, *, tie: bool, frozen: bool) -> None:
+        super().__init__()
+        self.embed = nn.Embedding(32, 16)
+        self.body = nn.Linear(16, 16)
+        self.norm = nn.LayerNorm(16)
+        self.head = nn.Linear(16, 32, bias=False)
+        if tie:
+            self.head.weight = self.embed.weight
+        self.frozen = frozen
+        if frozen:
+            self.body.requires_grad_(False)
+            self.norm.requires_grad_(False)
+            if not tie:
+                self.embed.requires_grad_(False)
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        hidden = self.embed(tokens)
+        if self.frozen:
+            hidden = hidden.detach()
+        return self.norm(self.body(hidden))
+
+
+def _chunked_head_loss(
+    model: _ChunkedLossModel,
+    hidden: torch.Tensor,
+    labels: torch.Tensor,
+    fail_at_chunk: int | None = None,
+    *,
+    num_outputs: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Runs the head and its backward chunk by chunk under ``set_manual_reshard`` /
+    ``set_defer_gradient_reduction`` / ``set_partial_backward``."""
+    outer_backward_follows = hidden.requires_grad
+    run_backward = torch.is_grad_enabled()
+    chunks = list(zip(hidden.detach().chunk(4), labels.chunk(4)))
+    total_loss, hidden_grads = hidden.new_zeros(()), []
+
+    def _release() -> None:
+        model.head.set_partial_backward(False)
+        model.head.set_defer_gradient_reduction(False)
+        model.head.set_manual_reshard(False)
+
+    try:
+        model.head.set_manual_reshard(True)
+        if run_backward:
+            model.head.set_defer_gradient_reduction(True)
+            model.head.set_partial_backward(True)
+        model.head.unshard()
+        for index, (chunk, label) in enumerate(chunks):
+            if index == fail_at_chunk:
+                raise RuntimeError("chunk failure")
+            chunk = chunk.detach().requires_grad_(outer_backward_follows)
+            if num_outputs == 1:
+                loss = nn.functional.cross_entropy(
+                    model.head(chunk), label, reduction="sum"
+                )
+            else:
+                logits_a = model.head(chunk)
+                logits_b = model.head(chunk * 0.5)
+                loss = nn.functional.cross_entropy(
+                    logits_a, label, reduction="sum"
+                ) + 0.25 * nn.functional.cross_entropy(logits_b, label, reduction="sum")
+            total_loss += loss.detach()
+            if run_backward:
+                if index == len(chunks) - 1 and not outer_backward_follows:
+                    _release()
+                loss.backward()
+                if outer_backward_follows:
+                    hidden_grads.append(chunk.grad)
+    finally:
+        _release()
+    if not run_backward:
+        model.head.reshard()
+    return total_loss, torch.cat(hidden_grads) if hidden_grads else None
+
+
+class TestFullyShardPartialBackward(FSDPTestContinuous):
+    @property
+    def world_size(self) -> int:
+        return min(4, torch.get_device_module(device_type).device_count())
+
+    def _init_models(
+        self,
+        mesh,
+        layout: str,
+        *,
+        frozen: bool,
+        reshard_after_forward: bool = False,
+        mp_policy: MixedPrecisionPolicy | None = None,
+    ):
+        torch.manual_seed(42)
+        tie = layout == "tied"
+        model = _ChunkedLossModel(tie=tie, frozen=frozen).to(device_type)
+        ref_model = copy.deepcopy(model)
+        mp_kw = {"mp_policy": mp_policy} if mp_policy is not None else {}
+        fully_shard(model.body, mesh=mesh, reshard_after_forward=True, **mp_kw)
+        if layout == "separate":
+            fully_shard(
+                model.norm,
+                mesh=mesh,
+                reshard_after_forward=reshard_after_forward,
+                **mp_kw,
+            )
+            fully_shard(
+                model.head,
+                mesh=mesh,
+                reshard_after_forward=reshard_after_forward,
+                **mp_kw,
+            )
+        elif layout == "grouped":
+            fully_shard(
+                [model.norm, model.head],
+                mesh=mesh,
+                reshard_after_forward=reshard_after_forward,
+                **mp_kw,
+            )
+        else:
+            fully_shard(
+                [model.embed, model.norm, model.head],
+                mesh=mesh,
+                reshard_after_forward=reshard_after_forward,
+                **mp_kw,
+            )
+        fully_shard(model, mesh=mesh, **mp_kw)
+        return model, ref_model
+
+    def _check_grads(
+        self,
+        model: nn.Module,
+        ref_model: nn.Module,
+        *,
+        rtol: float | None = None,
+        atol: float | None = None,
+    ) -> None:
+        for (name, param), (_, ref_param) in zip(
+            model.named_parameters(), ref_model.named_parameters()
+        ):
+            if not param.requires_grad:
+                self.assertIsNone(param.grad, name)
+                continue
+            self.assertIsNotNone(param.grad, name)
+            expected = ref_param.grad.detach().clone()
+            dist.all_reduce(expected, op=dist.ReduceOp.AVG)
+            self.assertEqual(
+                param.grad.full_tensor(),
+                expected,
+                rtol=rtol,
+                atol=atol,
+                msg=lambda msg, name=name: f"{name}: {msg}",
+            )
+
+    @skip_if_lt_x_gpu(4, allow_cpu=True)
+    def test_partial_backward_parity(self):
+        self.run_subtests(
+            {
+                "layout": ["separate", "grouped", "tied"],
+                "outer_backward_follows": [True, False],
+                "deferred": [False, True],
+                "replicate": [False, True],
+            },
+            self._test_partial_backward_parity,
+        )
+
+    def _test_partial_backward_parity(
+        self,
+        layout: str,
+        outer_backward_follows: bool,
+        deferred: bool,
+        replicate: bool,
+    ):
+        mesh = (
+            init_device_mesh(
+                device_type.type,
+                (2, self.world_size // 2),
+                mesh_dim_names=("rep", "shard"),
+            )
+            if replicate
+            else init_device_mesh(device_type.type, (self.world_size,))
+        )
+        model, ref_model = self._init_models(
+            mesh, layout, frozen=not outer_backward_follows
+        )
+        num_microbatches = 3
+        for microbatch in range(num_microbatches):
+            is_last = microbatch == num_microbatches - 1
+            if deferred:
+                model.set_requires_gradient_sync(is_last)
+                model.set_reshard_after_backward(is_last)
+                model.set_is_last_backward(is_last)
+            elif replicate:
+                model.set_requires_all_reduce(is_last)
+            torch.manual_seed(10 * self.rank + microbatch)
+            tokens = torch.randint(32, (16,), device=device_type.type)
+            labels = torch.randint(32, (16,), device=device_type.type)
+            hidden = model(tokens)
+            rs_count = 0
+            orig_rs = dist.reduce_scatter_single
+
+            def _count_rs(*args, **kwargs):
+                nonlocal rs_count
+                rs_count += 1
+                return orig_rs(*args, **kwargs)
+
+            with mock.patch.object(dist, "reduce_scatter_single", _count_rs):
+                loss, hidden_grad = _chunked_head_loss(model, hidden, labels)
+            if outer_backward_follows:
+                self.assertEqual(rs_count, 0)
+                hidden.backward(hidden_grad)
+            elif deferred and not is_last:
+                self.assertEqual(rs_count, 0)
+            else:
+                self.assertEqual(rs_count, 1)
+            ref_loss = nn.functional.cross_entropy(
+                ref_model.head(ref_model(tokens)), labels, reduction="sum"
+            )
+            ref_loss.backward()
+            self.assertEqual(loss, ref_loss)
+        self._check_grads(model, ref_model)
+        # Eval under no_grad uses set_manual_reshard + reshard() with <=1 AG.
+        with torch.no_grad():
+            tokens = torch.randint(32, (16,), device=device_type.type)
+            labels = torch.randint(32, (16,), device=device_type.type)
+            hidden = model(tokens)
+            ag_count = 0
+            orig_ag = dist.all_gather_single
+
+            def _count_ag(*args, **kwargs):
+                nonlocal ag_count
+                ag_count += 1
+                return orig_ag(*args, **kwargs)
+
+            with mock.patch.object(dist, "all_gather_single", _count_ag):
+                eval_loss, eval_grad = _chunked_head_loss(model, hidden, labels)
+            self.assertIsNone(eval_grad)
+            self.assertLessEqual(ag_count, 1)
+            self.assertIsInstance(model.head.weight, DTensor)
+            ref_eval_loss = nn.functional.cross_entropy(
+                ref_model.head(ref_model(tokens)), labels, reduction="sum"
+            )
+            self.assertEqual(eval_loss, ref_eval_loss)
+
+    @skip_if_lt_x_gpu(4, allow_cpu=True)
+    def test_partial_backward_exception(self):
+        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        model, ref_model = self._init_models(mesh, "grouped", frozen=False)
+        tokens = torch.randint(32, (16,), device=device_type.type)
+        labels = torch.randint(32, (16,), device=device_type.type)
+        model.set_requires_gradient_sync(True)
+        hidden = model(tokens)
+        with (
+            mock.patch.object(dist, "reduce_scatter_single") as reduce_scatter,
+            self.assertRaisesRegex(RuntimeError, "chunk failure"),
+        ):
+            _chunked_head_loss(model, hidden, labels, fail_at_chunk=2)
+        reduce_scatter.assert_not_called()
+        head_group = model.head._get_fsdp_state()._fsdp_param_group
+        self.assertFalse(head_group._manual_reshard)
+        self.assertFalse(head_group._defer_gradient_reduction)
+        self.assertIsNone(
+            model.head._get_fsdp_state()._state_ctx.partial_backward_states
+        )
+        del hidden
+        model.reset_iter_state()
+        model.zero_grad(set_to_none=True)
+        hidden = model(tokens)
+        loss, hidden_grad = _chunked_head_loss(model, hidden, labels)
+        hidden.backward(hidden_grad)
+        ref_loss = nn.functional.cross_entropy(
+            ref_model.head(ref_model(tokens)), labels, reduction="sum"
+        )
+        ref_loss.backward()
+        self.assertEqual(loss, ref_loss)
+        self._check_grads(model, ref_model)
+
+    @skip_if_lt_x_gpu(2, allow_cpu=True)
+    def test_partial_backward_mp_policy_and_sibling_grad_dtype(self):
+        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16, reduce_dtype=torch.float32
+        )
+        model, _ = self._init_models(mesh, "grouped", frozen=False, mp_policy=mp_policy)
+        baseline, _ = self._init_models(
+            mesh, "grouped", frozen=False, mp_policy=mp_policy
+        )
+        for microbatch in range(2):
+            is_last = microbatch == 1
+            for m in (model, baseline):
+                m.set_requires_gradient_sync(is_last)
+                m.set_reshard_after_backward(is_last)
+                m.set_is_last_backward(is_last)
+            torch.manual_seed(10 * self.rank + microbatch)
+            tokens = torch.randint(32, (16,), device=device_type.type)
+            labels = torch.randint(32, (16,), device=device_type.type)
+            hidden = model(tokens)
+            norm_grad_dtype_before = model.norm.weight.grad_dtype
+            chunks = [c.detach().requires_grad_() for c in hidden.chunk(2)]
+            label_chunks = labels.chunk(2)
+            try:
+                model.head.set_manual_reshard(True)
+                model.head.set_defer_gradient_reduction(True)
+                model.head.set_partial_backward(True)
+                model.head.unshard()
+                for idx, (chunk, lbl) in enumerate(zip(chunks, label_chunks)):
+                    out = model.head(chunk)
+                    if microbatch == 0 and idx == 0:
+                        self.assertEqual(model.head.weight.grad_dtype, torch.float32)
+                    self.assertEqual(
+                        model.norm.weight.grad_dtype, norm_grad_dtype_before
+                    )
+                    nn.functional.cross_entropy(out, lbl, reduction="sum").backward()
+                    self.assertEqual(model.head.weight.grad.dtype, torch.float32)
+                    self.assertEqual(
+                        model.norm.weight.grad_dtype, norm_grad_dtype_before
+                    )
+            finally:
+                model.head.set_partial_backward(False)
+                model.head.set_defer_gradient_reduction(False)
+                model.head.set_manual_reshard(False)
+            hidden.backward(torch.cat([c.grad for c in chunks]))
+            b_hidden = baseline(tokens)
+            nn.functional.cross_entropy(
+                baseline.head(b_hidden), labels, reduction="sum"
+            ).backward()
+        for (name, p), (_, bp) in zip(
+            model.named_parameters(), baseline.named_parameters()
+        ):
+            self.assertEqual(p.grad.dtype, torch.float32)
+            self.assertEqual(
+                p.grad.full_tensor(),
+                bp.grad.full_tensor(),
+                rtol=5e-2,
+                atol=5e-2,
+                msg=lambda msg, name=name: f"{name}: {msg}",
+            )
+        # Non-deferred (sync=True): root forward sets norm.weight.grad_dtype=None;
+        # set_defer_gradient_reduction(True) on head leaves norm's grad_dtype=None.
+        model.zero_grad(set_to_none=True)
+        model.set_requires_gradient_sync(True)
+        model.set_reshard_after_backward(True)
+        model.set_is_last_backward(True)
+        hidden = model(tokens)
+        self.assertIsNone(model.norm.weight.grad_dtype)
+        try:
+            model.head.set_manual_reshard(True)
+            model.head.set_defer_gradient_reduction(True)
+            model.head.set_partial_backward(True)
+            model.head.unshard()
+            c0 = hidden.detach().requires_grad_()
+            model.head(c0).sum().backward()
+            self.assertEqual(model.head.weight.grad.dtype, torch.float32)
+            self.assertIsNone(model.norm.weight.grad_dtype)
+        finally:
+            model.head.set_partial_backward(False)
+            model.head.set_defer_gradient_reduction(False)
+            model.head.set_manual_reshard(False)
+        hidden.backward(c0.grad)
+
+    @skip_if_lt_x_gpu(2, allow_cpu=True)
+    def test_partial_backward_skips_regather_when_reshard_after_forward(self):
+        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        for layout in ("grouped", "tied"):
+            model, ref_model = self._init_models(
+                mesh, layout, frozen=False, reshard_after_forward=True
+            )
+            for microbatch in range(2):
+                torch.manual_seed(10 * self.rank + microbatch)
+                tokens = torch.randint(32, (16,), device=device_type.type)
+                labels = torch.randint(32, (16,), device=device_type.type)
+                hidden = model(tokens)
+                loss, hidden_grad = _chunked_head_loss(model, hidden, labels)
+                self.assertNotIsInstance(model.head.weight, DTensor)
+                all_gather_single = dist.all_gather_single
+                bwd_all_gathers = 0
+
+                def count_all_gather(*args, **kwargs):
+                    nonlocal bwd_all_gathers
+                    bwd_all_gathers += 1
+                    return all_gather_single(*args, **kwargs)
+
+                with mock.patch.object(dist, "all_gather_single", count_all_gather):
+                    hidden.backward(hidden_grad)
+                self.assertEqual(bwd_all_gathers, 1)
+                self.assertIsInstance(model.head.weight, DTensor)
+                ref_loss = nn.functional.cross_entropy(
+                    ref_model.head(ref_model(tokens)), labels, reduction="sum"
+                )
+                ref_loss.backward()
+                self.assertEqual(loss, ref_loss)
+            self._check_grads(model, ref_model)
+
+    @skip_if_lt_x_gpu(2, allow_cpu=True)
+    def test_partial_backward_pp_manual_finalization_and_mtp(self):
+        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        model, ref_model = self._init_models(mesh, "grouped", frozen=True)
+        model.set_manual_backward_finalization(True)
+        model.set_requires_gradient_sync(True)  # leftover True on mb 0
+        model.set_reshard_after_backward(False)
+        rs_count = 0
+        orig_rs = dist.reduce_scatter_single
+
+        def _count_rs(*args, **kwargs):
+            nonlocal rs_count
+            rs_count += 1
+            return orig_rs(*args, **kwargs)
+
+        with mock.patch.object(dist, "reduce_scatter_single", _count_rs):
+            for microbatch in range(2):
+                if microbatch > 0:
+                    model.set_requires_gradient_sync(False)
+                torch.manual_seed(10 * self.rank + microbatch)
+                tokens = torch.randint(32, (16,), device=device_type.type)
+                labels = torch.randint(32, (16,), device=device_type.type)
+                hidden = model(tokens)
+                loss, _ = _chunked_head_loss(model, hidden, labels, num_outputs=2)
+                ref_h = ref_model(tokens)
+                ref_loss = nn.functional.cross_entropy(
+                    ref_model.head(ref_h), labels, reduction="sum"
+                ) + 0.25 * nn.functional.cross_entropy(
+                    ref_model.head(ref_h * 0.5), labels, reduction="sum"
+                )
+                ref_loss.backward()
+                self.assertEqual(loss, ref_loss)
+            self.assertEqual(rs_count, 0)
+            model.set_requires_gradient_sync(True)
+            model.set_reshard_after_backward(True)
+            model.finalize_backward()
+        self.assertEqual(rs_count, 1)
+        self.assertIsInstance(model.head.weight, DTensor)
+        self._check_grads(model, ref_model)
+
 
 instantiate_parametrized_tests(TestFullyShardGradientAccumulation)
 instantiate_parametrized_tests(TestFullyShardNDTraining)
