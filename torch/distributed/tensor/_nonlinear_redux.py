@@ -21,6 +21,7 @@ from torch.distributed.tensor.placement_types import (
     Replicate,
     Shard,
 )
+from torch.utils._pytree import tree_map_only
 
 
 # Mapping from argmin/argmax ops to their corresponding value ops (min/max)
@@ -44,36 +45,64 @@ def _get_output_sharding(
     op_call: torch._ops.OpOverload,
     args: tuple[object, ...],
     kwargs: dict[str, object],
+    input_spec: DTensorSpec,
+    dim: int | None,
+    keepdim: bool,
 ) -> OutputSharding:
-    """Get the output sharding for the given op."""
+    """Get output specs for the layout the nonlinear handler computes on."""
+    from torch.distributed.tensor._ops._math_ops import (
+        _infer_reduce_dims_map,
+        _infer_reduction_dims,
+        replicate_reduction_dims,
+    )
+
     op_info = dtensor.DTensor._op_dispatcher.unwrap_to_op_info(op_call, args, kwargs)
     dtensor.DTensor._op_dispatcher.sharding_propagator.propagate(op_info)
     output_sharding = op_info.output_sharding
     if output_sharding is None:
         raise AssertionError("output sharding should not be None")
-    return output_sharding
+    reduce_dims = _infer_reduction_dims(dim, input_spec.ndim, op_call)
+    if reduce_dims is None:
+        reduce_dims = list(range(input_spec.ndim))
+    dim_map = _infer_reduce_dims_map(reduce_dims, input_spec.ndim, keepdim)
+    # The handler gathers reduction-dim shards but keeps all other mesh dims.
+    out_placements = replicate_reduction_dims(input_spec.placements, reduce_dims)
+    out_placements = tuple(
+        Shard(dim_map[p.dim]) if isinstance(p, Shard) else p for p in out_placements
+    )
+    shard_order = input_spec.shard_order
+    if input_spec.use_strided_shard_as_shard_order:
+        shard_order = DTensorSpec.compute_default_shard_order(input_spec.placements)
+    out_shard_order = tuple(
+        entry._replace(tensor_dim=dim_map[entry.tensor_dim])
+        for entry in shard_order
+        if entry.tensor_dim not in reduce_dims
+    )
+    return OutputSharding(
+        output_spec=tree_map_only(
+            DTensorSpec,
+            lambda spec: DTensorSpec(
+                input_spec.mesh,
+                out_placements,
+                tensor_meta=spec.tensor_meta,
+                shard_order=out_shard_order,
+            ),
+            output_sharding.output_spec,
+        )
+    )
 
 
 def _prep_arguments(
     op_call_repr: str,
     args: tuple[object, ...],
     kwargs: dict[str, object] | None,
-) -> tuple[
-    torch.Tensor,
-    torch.Size,
-    "torch.distributed.device_mesh.DeviceMesh",
-    tuple[Placement, ...],
-    int | None,
-    bool,
-]:
+) -> tuple[torch.Tensor, DTensorSpec, int | None, bool]:
     """
     Prepare arguments for nonlinear reduction ops.
 
     Returns:
         local_tensor: The local tensor to operate on
-        global_shape: The global shape of the DTensor
-        device_mesh: The device mesh
-        placements: The placements tuple
+        input_spec: The spec of the prepared DTensor
         dim: The reduction dimension (can be None)
         keepdim: Whether to keep the reduced dimension
     """
@@ -103,11 +132,7 @@ def _prep_arguments(
         input_dtensor = input_dtensor.redistribute(
             device_mesh=device_mesh, placements=target_placements
         )
-        placements = input_dtensor.placements
-    local_tensor = input_dtensor.to_local()
-    global_shape = input_dtensor.shape
-
-    return local_tensor, global_shape, device_mesh, placements, dim, keepdim
+    return input_dtensor.to_local(), input_dtensor._spec, dim, keepdim
 
 
 def _get_expected_shape(
@@ -226,15 +251,17 @@ def argminmax_handler(
     if op_call not in _ARGMINMAX_REDUCTION_OPS:
         raise NotImplementedError(f"Unsupported reduction op: {op_call}")
 
-    local_tensor, global_shape, device_mesh, placements, dim, keepdim = _prep_arguments(
-        str(op_call), args, kwargs
-    )
-    output_sharding = _get_output_sharding(op_call, args, kwargs)
-
-    expected_shape = _get_expected_shape(local_tensor, dim, keepdim)
+    local_tensor, input_spec, dim, keepdim = _prep_arguments(str(op_call), args, kwargs)
+    global_shape = input_spec.shape
+    device_mesh = input_spec.mesh
+    placements = input_spec.placements
     shard_mesh_dims = _collect_shard_mesh_dims(
         str(op_call), local_tensor, placements, dim
     )
+    output_sharding = _get_output_sharding(
+        op_call, args, kwargs, input_spec, dim, keepdim
+    )
+    expected_shape = _get_expected_shape(local_tensor, dim, keepdim)
 
     # Compute local reduction
     if dim is None:
@@ -278,15 +305,17 @@ def minmax_dim_handler(
 
     This is a pure function handler that doesn't require instantiation.
     """
-    local_tensor, global_shape, device_mesh, placements, dim, keepdim = _prep_arguments(
-        str(op_call), args, kwargs
-    )
-    output_sharding = _get_output_sharding(op_call, args, kwargs)
-
-    expected_shape = _get_expected_shape(local_tensor, dim, keepdim)
+    local_tensor, input_spec, dim, keepdim = _prep_arguments(str(op_call), args, kwargs)
+    global_shape = input_spec.shape
+    device_mesh = input_spec.mesh
+    placements = input_spec.placements
     shard_mesh_dims = _collect_shard_mesh_dims(
         str(op_call), local_tensor, placements, dim
     )
+    output_sharding = _get_output_sharding(
+        op_call, args, kwargs, input_spec, dim, keepdim
+    )
+    expected_shape = _get_expected_shape(local_tensor, dim, keepdim)
 
     # Compute local reduction - min/max with dim always requires dim
     if dim is None:
