@@ -4044,7 +4044,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     }
 
     def generic_getattr(
-        self, tx: "InstructionTranslatorBase", name: str
+        self, tx: "InstructionTranslatorBase", name: str, *, call_getattr: bool = False
     ) -> VariableTracker:
         """Dynamo implementation of CPython's PyObject_GenericGetAttr.
 
@@ -4095,6 +4095,17 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         # Step 2: Data descriptors on the type take priority over instance dict.
         if type_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(type_attr):
+            if (
+                call_getattr
+                and istype(type_attr, property)
+                and isinstance(self, variables.UnspecializedNNModuleVariable)
+                and not self._is_c_defined_property(type_attr)
+            ):
+                out = variables.nn_module.module_property_getattr(
+                    tx, self, self.cls_source, name, type_attr
+                )
+                if out is not None:
+                    return out
             return self.resolve_data_descriptor(tx, name, type_attr, source)
 
         # Step 3: Instance __dict__ — return as-is, no descriptor invocation.
@@ -4193,7 +4204,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 # Pass through to __getattr__ if __getattribute__ fails
                 handle_observed_exception(tx)
 
-        return self.generic_getattr(tx, name)
+        return self.generic_getattr(tx, name, call_getattr=True)
 
     def resolve_data_descriptor(
         self,
@@ -5345,7 +5356,9 @@ class UserDefinedDictVariable(UserDefinedObjectVariable, ConstDictVariable):
     def __init__(
         self,
         value: object,
-        items: dict[VariableTracker, VariableTracker] | None = None,
+        items: dict[VariableTracker, VariableTracker]
+        | dict[HashableTracker, VariableTracker]
+        | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(value, items=items if items is not None else {}, **kwargs)
