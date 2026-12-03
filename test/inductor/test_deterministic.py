@@ -2,6 +2,7 @@
 import contextlib
 import os
 import pathlib
+import platform
 import subprocess
 import sys
 import tempfile
@@ -283,6 +284,13 @@ class DeterministicTest(TestCase):
             env["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "0"
             if enable_determinism:
                 env["TORCHINDUCTOR_DETERMINISTIC"] = "1"
+            if platform.machine() == "aarch64":
+                # On aarch64 the benchmark subprocess can fail to import torch
+                # with "libc10.so: cannot allocate memory in static TLS block"
+                # after numpy/pandas/scipy are loaded; reserve more static TLS.
+                env.setdefault(
+                    "GLIBC_TUNABLES", "glibc.rtld.optional_static_tls=1000000"
+                )
 
         # set to false if you want to check how the test fails without
         # the deterministic mode
