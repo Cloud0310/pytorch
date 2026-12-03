@@ -1879,7 +1879,7 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
             def forward(self, x):
                 if self.update_weight:
                     self._buffers["weight"] = x + 11
-                return x + self.weight + self.offset
+                return x + getattr(self, "weight", 10) + self.offset
 
         model = Model()
         model.torchdynamo_force_dynamic = not specialize
