@@ -1833,6 +1833,8 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                         or not torch._dynamo.config.skip_nnmodule_hook_guards
                     ):
                         install_guard(hooks_source.make_guard(GuardBuilder.TYPE_MATCH))
+                    # Validate even empty OrderedDicts, whose raw storage may have orphaned links.
+                    _dict_input_snapshot(hooks_dict)
                     result = _build_hooks_dict(
                         hooks_dict,
                         {},
@@ -1877,9 +1879,10 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 value = LazyVariableTracker.create(v, source_value, tx=tx)
                 return key, value
 
-            result = dict(
-                build_key_value(i, k, v) for i, k, v in _dict_input_snapshot(hooks_dict)
-            )
+            from .builder import _build_dict_items, _dict_items_and_order
+
+            snapshot, reordered = _dict_items_and_order(hooks_dict, hooks_dict_source)
+            result = _build_dict_items(snapshot, build_key_value, reordered=reordered)
 
             result_vt = _build_hooks_dict(
                 hooks_dict,
